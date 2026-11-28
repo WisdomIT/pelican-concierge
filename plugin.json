@@ -15,6 +15,7 @@
         "server"
     ],
     "panel_version": "^1.0.0-beta35",
+    "api_version": 1,
     "composer_packages": {
         "anthropic-ai/sdk": "^0.7"
     }

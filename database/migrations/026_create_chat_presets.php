@@ -102,8 +102,19 @@ return new class extends Migration
         }
     }
 
+    /**
+     * 🔴 `trans()` 가 아니라 **lang 파일을 직접 읽는다.** 패널 1.0.0-rc 부터 플러그인 설치는
+     *    이 플러그인의 프로바이더가 부트되기 전에 마이그레이션을 돌린다 — 그 시점에는
+     *    `concierge::` 번역 네임스페이스가 없어서 `trans()` 가 키 문자열을 그대로 돌려주고,
+     *    그 키가 문구로 저장됐다(rc.4 새 설치에서 실측: 버튼에 `concierge::strings.preset_label_status`).
+     *    이미 그렇게 심긴 설치는 031 이 고친다.
+     */
     private function line(string $key, string $locale): string
     {
-        return (string) trans("concierge::strings.{$key}", [], $locale);
+        static $lines = [];
+
+        $lines[$locale] ??= (array) require dirname(__DIR__, 2) . "/lang/{$locale}/strings.php";
+
+        return (string) ($lines[$locale][$key] ?? $lines['en'][$key] ?? $key);
     }
 };

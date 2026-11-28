@@ -44,6 +44,7 @@ use WisdomIT\Concierge\Services\ServerProvisioner;
 use WisdomIT\Concierge\Support\ConsoleLog;
 use WisdomIT\Concierge\Support\SecretMasker;
 use WisdomIT\Concierge\Support\SecretStore;
+use Illuminate\Support\Facades\Validator;
 
 /**
  * 도구 모음 — 정의와 실행이 한 곳에 있다.
@@ -120,6 +121,14 @@ final class AgentToolbox
     {
         return $this->adminRead ??= new AdminReadTools($this->user);
     }
+
+    /** 접속자 수 규약 (#112). */
+    private function gameQueries(): GameQueryTools
+    {
+        return $this->gameQueries ??= new GameQueryTools($this->catalog);
+    }
+
+    private ?GameQueryTools $gameQueries = null;
 
     /** egg 가져오기 (#105). */
     private function eggImport(): EggImportTools
@@ -335,6 +344,49 @@ final class AgentToolbox
                 ]);
             })(),
 
+            'set_egg_game_query' => (function () use ($common, $input) {
+                // 검사는 카드 앞에서 끝난다 — egg 존재·프로토콜·포트 규칙까지.
+                $plan = $this->gameQueries()->plan($input);
+
+                return array_merge($common, [
+                    'lines' => array_values(array_filter([
+                        ['label' => trans('concierge::strings.card_egg'), 'value' => $plan['egg']],
+                        ['label' => trans('concierge::strings.card_query_protocol'), 'value' => $plan['protocol']],
+                        ['label' => trans('concierge::strings.card_query_port'), 'value' => trans(
+                            match (true) {
+                                filled($plan['port_variable']) => 'concierge::strings.card_query_port_variable',
+                                (int) $plan['port_offset'] !== 0 => 'concierge::strings.card_query_port_offset',
+                                default => 'concierge::strings.card_query_port_same',
+                            },
+                            ['variable' => $plan['port_variable'], 'offset' => $plan['port_offset']],
+                        )],
+                        // 🔴 카탈로그에서 왔는지 사람이 준 값인지 밝힌다 — 승인의 근거가 다르다.
+                        ['label' => trans('concierge::strings.card_query_source'), 'value' => trans(
+                            $plan['source'] === 'catalog'
+                                ? 'concierge::strings.card_query_source_catalog'
+                                : 'concierge::strings.card_query_source_given',
+                        )],
+                        // 이미 이어져 있으면 새로 만드는 게 아니라 바꾸는 것이다.
+                        $plan['replaces'] === null ? null : [
+                            'label' => trans('concierge::strings.card_query_replaces'),
+                            'value' => (string) $plan['replaces'],
+                        ],
+                    ])),
+                    'note' => trans('concierge::strings.card_note_set_egg_game_query'),
+                    'danger' => $plan['replaces'] !== null,
+                ]);
+            })(),
+
+            'remove_egg_game_query' => (function () use ($common, $input) {
+                $egg = trim((string) ($input['egg'] ?? ''));
+
+                return array_merge($common, [
+                    'lines' => [['label' => trans('concierge::strings.card_egg'), 'value' => $egg]],
+                    'note' => trans('concierge::strings.card_note_remove_egg_game_query'),
+                    'danger' => true,
+                ]);
+            })(),
+
             'import_egg' => (function () use ($common, $input) {
                 // 검사는 카드 앞에서 끝난다 — 주소 형태·스킴·확장자, 그리고 공식 목록 대조까지.
                 $plan = $this->eggImport()->plan($input);
@@ -505,7 +557,17 @@ final class AgentToolbox
         'create_catalog_game', 'update_catalog_game', 'delete_catalog_game',
         // egg 가져오기 (#105) — 화면 툴바의 Import 와 같은 `import egg` 권한
         'list_importable_eggs', 'import_egg',
+        // 접속자 수 규약 (#112) — Player Counter 가 있을 때만 노출된다
+        'list_game_queries', 'set_egg_game_query', 'remove_egg_game_query',
     ];
+
+    /**
+     * Player Counter 플러그인이 있어야 뜻이 있는 도구들 (#112).
+     *
+     * 🔴 없는 플러그인의 도구를 쥐여 주면 모델이 불러 보고 실패한다 — 왕복이 낭비되고
+     *    사용자는 없는 화면을 찾아다닌다. 모드 도구가 Modrinth·uMod 에 대해 하는 것과 같다.
+     */
+    private const PLAYER_COUNTER_TOOLS = ['list_game_queries', 'set_egg_game_query', 'remove_egg_game_query'];
 
     /**
      * 어드민 도구별로 요구하는 **리소스 권한** (#46).
@@ -566,6 +628,12 @@ final class AgentToolbox
         // 접두어 enum 에는 import 가 없다 — 문자열 형태를 쓴다.
         'list_importable_eggs' => 'import egg',
         'import_egg' => 'import egg',
+        // 접속자 수 규약 (#112). Player Counter 의 화면이 DefaultAdminPolicies 로
+        // `game_query` 를 쓰므로 **같은 권한**을 요구한다 — 화면과 도구가 갈리면 안 된다(#97).
+        // 접두어 enum 에 없는 모델이라 문자열 형태를 쓴다.
+        'list_game_queries' => 'viewList game_query',
+        'set_egg_game_query' => 'update game_query',
+        'remove_egg_game_query' => 'update game_query',
         // 사용자·역할 2차 (#63)
         'update_panel_user' => [RolePermissionPrefixes::Update, RolePermissionModels::User],
         'send_password_reset' => [RolePermissionPrefixes::Update, RolePermissionModels::User],
@@ -662,6 +730,12 @@ final class AgentToolbox
 
     private function isRelevant(string $name): bool
     {
+        // 🔴 Player Counter 가 없으면 그 플러그인의 도구는 **아예 없는 것으로 한다** (#112).
+        //    권한보다 먼저 본다 — 권한이 있어도 조작할 대상이 없다.
+        if (in_array($name, self::PLAYER_COUNTER_TOOLS, true) && !PlayerCount::available()) {
+            return false;
+        }
+
         // 관리 도구는 서버 유무와 무관하고, 리소스 권한 하나하나로 갈린다 (#46).
         if (isset(self::ADMIN_TOOL_PERMISSIONS[$name])) {
             return $this->allowedByAdminPermission($name);
@@ -1370,6 +1444,44 @@ final class AgentToolbox
                     'required' => ['url'],
                 ],
             ],
+            // ── 접속자 수 규약 (#112). Player Counter 가 없으면 노출되지 않는다. ──
+            [
+                'name' => 'list_game_queries',
+                'description' => 'How each egg is asked for its player count, and — more usefully — which eggs have no such recipe at all. '
+                    . 'An egg without one shows no player count anywhere, and nothing else on the panel says so. '
+                    . 'Where our catalogue already declares the protocol and port for an egg, that is included: it is a verified '
+                    . 'value, so propose it rather than asking.',
+                'inputSchema' => ['type' => 'object', 'properties' => (object) [], 'required' => []],
+            ],
+            [
+                'name' => 'set_egg_game_query',
+                'description' => 'Give an egg a player-count recipe, so servers on it start reporting who is online. '
+                    . 'Call it with just the egg to use our catalogue\'s own declaration — that is the normal case. '
+                    . 'Supply protocol and port only when the catalogue has nothing, and then only with values the administrator gave you: '
+                    . '**never guess a port**. A wrong one fails silently and is indistinguishable from an empty server, which is worse '
+                    . 'than leaving it unlinked. After linking, the result says whether a real server actually answered. '
+                    . 'Confirmation card runs first.',
+                'inputSchema' => [
+                    'type' => 'object',
+                    'properties' => [
+                        'egg' => ['type' => 'string', 'description' => 'Egg name as imported on this panel.'],
+                        'protocol' => ['type' => 'string', 'description' => 'Only when the catalogue has no entry: source, goldsrc, minecraft_java, minecraft_bedrock, cfx or palworld.'],
+                        'port_variable' => ['type' => 'string', 'description' => 'Egg variable holding the query port, when the game uses a separate one (for example QUERY_PORT).'],
+                        'port_offset' => ['type' => 'integer', 'description' => 'Or how far the query port sits above the allocation port. Give one of these, not both.'],
+                    ],
+                    'required' => ['egg'],
+                ],
+            ],
+            [
+                'name' => 'remove_egg_game_query',
+                'description' => 'Take a player-count recipe away from an egg. Servers on it stop reporting players. '
+                    . 'Confirmation card runs first.',
+                'inputSchema' => [
+                    'type' => 'object',
+                    'properties' => ['egg' => ['type' => 'string', 'description' => 'Egg name.']],
+                    'required' => ['egg'],
+                ],
+            ],
             [
                 'name' => 'list_mounts',
                 'description' => 'Mounts configured on this panel — host directories attached into servers, and which nodes and eggs use them.',
@@ -1736,6 +1848,8 @@ final class AgentToolbox
         'create_catalog_game', 'update_catalog_game', 'delete_catalog_game',
         // egg 가져오기 (#105) — 대상이 서버가 아니라 패널 전체다
         'import_egg',
+        // 접속자 수 규약 (#112) — 대상이 egg 다
+        'set_egg_game_query', 'remove_egg_game_query',
     ];
 
     private const CONFIRM_TOOLS = [
@@ -1744,6 +1858,8 @@ final class AgentToolbox
         // 🔴 egg 가져오기 (#105) — 남이 쓴 설치 스크립트를 이 패널에 들이는 일이다.
         //    카드가 출처를 밝히고, 공식 목록 밖 주소는 그렇다고 적는다.
         'import_egg',
+        // 접속자 수 규약 (#112) — 그 egg 로 만든 **모든 서버**의 위젯이 함께 바뀐다.
+        'set_egg_game_query', 'remove_egg_game_query',
         'start_server', 'stop_server', 'restart_server',
         'accept_minecraft_eula', 'replace_in_server_file',
         'create_server', 'install_mod',
@@ -1918,6 +2034,7 @@ final class AgentToolbox
 
         if ($name === 'create_schedule') {
             [$parts, $action, $payload] = $this->schedulePlan($input);
+            $this->assertMaySchedule($server, $action);
 
             return $common + [
                 'lines' => [
@@ -2374,6 +2491,10 @@ final class AgentToolbox
                 // egg 가져오기 (#105)
                 'list_importable_eggs' => new ToolCallResult($name, $input, $this->eggImport()->listImportable($input)),
                 'import_egg' => new ToolCallResult($name, $input, $this->eggImport()->import($input)),
+                // 접속자 수 규약 (#112)
+                'list_game_queries' => new ToolCallResult($name, $input, $this->json($this->gameQueries()->list())),
+                'set_egg_game_query' => new ToolCallResult($name, $input, $this->json($this->gameQueries()->set($input))),
+                'remove_egg_game_query' => new ToolCallResult($name, $input, $this->json($this->gameQueries()->remove($input))),
                 default => ToolCallResult::error($name, $input, "Unknown tool: {$name}"),
             };
         } catch (ToolException $exception) {
@@ -2472,6 +2593,46 @@ final class AgentToolbox
     }
 
     /**
+     * 예약에 담을 **작업 자체**를 할 권한이 있는지 본다.
+     *
+     * 🔴 `schedule.create` 만으로는 부족하다. 그것만 보면 전원·콘솔·백업 권한이 없는 서브유저가
+     *    "매일 4시에 재시작" 예약을 만들어 못 하게 막아 둔 일을 예약으로 돌려 할 수 있다 —
+     *    코어가 GHSA-4372-gqj3-xg77 로 막은 우회와 같은 것이고, 이 도구에 그대로 남아 있었다
+     *    (rc.4 에서 실측: schedule.* 만 가진 서브유저가 power·command·backup 작업을 전부 만들었다).
+     *
+     *    코어는 작업 스키마의 canCreate() 로 본다(Extensions\Tasks\Schemas). 그 계약은 패널
+     *    버전에 따라 없거나 시그니처가 다르므로 **같은 대응표를 여기 둔다** — 코어가 표를 바꾸면
+     *    이쪽도 맞춰야 한다.
+     *
+     * @throws ToolPermissionException
+     */
+    private function assertMaySchedule(Server $server, string $action): void
+    {
+        $permission = match ($action) {
+            'start' => SubuserPermission::ControlStart,
+            'restart' => SubuserPermission::ControlRestart,
+            'stop' => SubuserPermission::ControlStop,
+            'command' => SubuserPermission::ControlConsole,
+            'backup' => SubuserPermission::BackupCreate,
+            default => null,
+        };
+
+        if ($permission && !$this->user->can($permission, $server)) {
+            throw new ToolPermissionException(sprintf(
+                "You may create schedules on this server, but not one that does '%s' — that needs the %s permission. "
+                . 'The user has to ask the server owner for it.',
+                $action,
+                $permission->value,
+            ));
+        }
+
+        // 코어의 백업 작업 스키마와 같은 조건 — 한도가 0 이면 예약이 매번 실패만 한다.
+        if ($action === 'backup' && $server->backup_limit <= 0) {
+            throw new ToolInputException('This server is not allowed any backups, so a backup cannot be scheduled. An admin has to grant a backup limit.');
+        }
+    }
+
+    /**
      * 이름이나 id 로 예약을 찾는다.
      *
      * @throws ToolInputException
@@ -2518,6 +2679,7 @@ final class AgentToolbox
     {
         $server = $this->serverFor('create_schedule', $input);
         [$parts, $action, $payload] = $this->schedulePlan($input);
+        $this->assertMaySchedule($server, $action);
 
         $schedule = Schedule::create([
             'server_id' => $server->id,
@@ -2614,7 +2776,10 @@ final class AgentToolbox
 
         $variable = $server->variables->firstWhere('env_variable', $name);
 
-        if ($variable === null) {
+        // ⚠ 안 보이는 변수는 **없는 것과 같은 답**을 준다 — 목록(list_server_variables)이 이미
+        //   숨기는 것을 여기서 "있지만 못 고친다"고 하면 이름이 새어 나간다. 코어도 rc.4 에서
+        //   Startup 저장 경로에 같은 검사를 넣었다(user_viewable 아니면 403).
+        if ($variable === null || !$variable->user_viewable) {
             throw new ToolInputException("There is no variable called '{$name}'. Check list_server_variables first.");
         }
 
@@ -2625,6 +2790,26 @@ final class AgentToolbox
 
         if ($value === '') {
             throw new ToolInputException('Specify the new value.');
+        }
+
+        // 🔴 egg 가 정한 규칙을 여기서도 지킨다. 화면(Startup)과 클라이언트 API 는 저장 전에
+        //    같은 검증을 하는데 이 도구만 건너뛰고 server_variables 에 바로 썼다 — 선택지가
+        //    `in:alpha,beta` 인 변수에 다른 값이 그대로 들어갔다(rc.4 에서 실측). 코어가
+        //    GHSA-3rqm-29fr-3xf2 로 막은 것과 같은 종류의 구멍이 에이전트 쪽에 남아 있던 셈이다.
+        //    ⚠ 오류 문구에 **값을 넣지 않는다** — 시크릿 변수일 수 있고, 이 문구는 기록에 남는다.
+        $rules = array_values(array_filter((array) $variable->rules));
+
+        if ($rules !== []) {
+            $validator = Validator::make(['value' => $value], ['value' => $rules]);
+
+            if ($validator->fails()) {
+                throw new ToolInputException(sprintf(
+                    "That value is not accepted for '%s': %s The egg's rules for it are: %s.",
+                    $name,
+                    implode(' ', $validator->errors()->all()),
+                    implode('|', $rules),
+                ));
+            }
         }
 
         return [$variable, $value];
@@ -2658,6 +2843,8 @@ final class AgentToolbox
                     'name' => $v->variable?->name ?? $v->env_variable,
                     'value' => $value,
                     'editable' => (bool) $v->user_editable,
+                    // 고칠 때 지켜야 하는 규칙 — 모르면 모델이 거절당할 값을 제안한다.
+                    'rules' => implode('|', array_filter((array) $v->rules)),
                 ];
             })->values()->all();
 
