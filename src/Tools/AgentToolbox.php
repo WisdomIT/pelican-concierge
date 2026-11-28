@@ -44,6 +44,7 @@ use WisdomIT\Concierge\Services\ServerProvisioner;
 use WisdomIT\Concierge\Support\ConsoleLog;
 use WisdomIT\Concierge\Support\SecretMasker;
 use WisdomIT\Concierge\Support\SecretStore;
+use Illuminate\Support\Facades\Validator;
 
 /**
  * 도구 모음 — 정의와 실행이 한 곳에 있다.
@@ -2033,6 +2034,7 @@ final class AgentToolbox
 
         if ($name === 'create_schedule') {
             [$parts, $action, $payload] = $this->schedulePlan($input);
+            $this->assertMaySchedule($server, $action);
 
             return $common + [
                 'lines' => [
@@ -2591,6 +2593,46 @@ final class AgentToolbox
     }
 
     /**
+     * 예약에 담을 **작업 자체**를 할 권한이 있는지 본다.
+     *
+     * 🔴 `schedule.create` 만으로는 부족하다. 그것만 보면 전원·콘솔·백업 권한이 없는 서브유저가
+     *    "매일 4시에 재시작" 예약을 만들어 못 하게 막아 둔 일을 예약으로 돌려 할 수 있다 —
+     *    코어가 GHSA-4372-gqj3-xg77 로 막은 우회와 같은 것이고, 이 도구에 그대로 남아 있었다
+     *    (rc.4 에서 실측: schedule.* 만 가진 서브유저가 power·command·backup 작업을 전부 만들었다).
+     *
+     *    코어는 작업 스키마의 canCreate() 로 본다(Extensions\Tasks\Schemas). 그 계약은 패널
+     *    버전에 따라 없거나 시그니처가 다르므로 **같은 대응표를 여기 둔다** — 코어가 표를 바꾸면
+     *    이쪽도 맞춰야 한다.
+     *
+     * @throws ToolPermissionException
+     */
+    private function assertMaySchedule(Server $server, string $action): void
+    {
+        $permission = match ($action) {
+            'start' => SubuserPermission::ControlStart,
+            'restart' => SubuserPermission::ControlRestart,
+            'stop' => SubuserPermission::ControlStop,
+            'command' => SubuserPermission::ControlConsole,
+            'backup' => SubuserPermission::BackupCreate,
+            default => null,
+        };
+
+        if ($permission && !$this->user->can($permission, $server)) {
+            throw new ToolPermissionException(sprintf(
+                "You may create schedules on this server, but not one that does '%s' — that needs the %s permission. "
+                . 'The user has to ask the server owner for it.',
+                $action,
+                $permission->value,
+            ));
+        }
+
+        // 코어의 백업 작업 스키마와 같은 조건 — 한도가 0 이면 예약이 매번 실패만 한다.
+        if ($action === 'backup' && $server->backup_limit <= 0) {
+            throw new ToolInputException('This server is not allowed any backups, so a backup cannot be scheduled. An admin has to grant a backup limit.');
+        }
+    }
+
+    /**
      * 이름이나 id 로 예약을 찾는다.
      *
      * @throws ToolInputException
@@ -2637,6 +2679,7 @@ final class AgentToolbox
     {
         $server = $this->serverFor('create_schedule', $input);
         [$parts, $action, $payload] = $this->schedulePlan($input);
+        $this->assertMaySchedule($server, $action);
 
         $schedule = Schedule::create([
             'server_id' => $server->id,
@@ -2733,7 +2776,10 @@ final class AgentToolbox
 
         $variable = $server->variables->firstWhere('env_variable', $name);
 
-        if ($variable === null) {
+        // ⚠ 안 보이는 변수는 **없는 것과 같은 답**을 준다 — 목록(list_server_variables)이 이미
+        //   숨기는 것을 여기서 "있지만 못 고친다"고 하면 이름이 새어 나간다. 코어도 rc.4 에서
+        //   Startup 저장 경로에 같은 검사를 넣었다(user_viewable 아니면 403).
+        if ($variable === null || !$variable->user_viewable) {
             throw new ToolInputException("There is no variable called '{$name}'. Check list_server_variables first.");
         }
 
@@ -2744,6 +2790,26 @@ final class AgentToolbox
 
         if ($value === '') {
             throw new ToolInputException('Specify the new value.');
+        }
+
+        // 🔴 egg 가 정한 규칙을 여기서도 지킨다. 화면(Startup)과 클라이언트 API 는 저장 전에
+        //    같은 검증을 하는데 이 도구만 건너뛰고 server_variables 에 바로 썼다 — 선택지가
+        //    `in:alpha,beta` 인 변수에 다른 값이 그대로 들어갔다(rc.4 에서 실측). 코어가
+        //    GHSA-3rqm-29fr-3xf2 로 막은 것과 같은 종류의 구멍이 에이전트 쪽에 남아 있던 셈이다.
+        //    ⚠ 오류 문구에 **값을 넣지 않는다** — 시크릿 변수일 수 있고, 이 문구는 기록에 남는다.
+        $rules = array_values(array_filter((array) $variable->rules));
+
+        if ($rules !== []) {
+            $validator = Validator::make(['value' => $value], ['value' => $rules]);
+
+            if ($validator->fails()) {
+                throw new ToolInputException(sprintf(
+                    "That value is not accepted for '%s': %s The egg's rules for it are: %s.",
+                    $name,
+                    implode(' ', $validator->errors()->all()),
+                    implode('|', $rules),
+                ));
+            }
         }
 
         return [$variable, $value];
@@ -2777,6 +2843,8 @@ final class AgentToolbox
                     'name' => $v->variable?->name ?? $v->env_variable,
                     'value' => $value,
                     'editable' => (bool) $v->user_editable,
+                    // 고칠 때 지켜야 하는 규칙 — 모르면 모델이 거절당할 값을 제안한다.
+                    'rules' => implode('|', array_filter((array) $v->rules)),
                 ];
             })->values()->all();
 

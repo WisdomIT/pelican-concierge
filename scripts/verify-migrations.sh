@@ -91,6 +91,13 @@ run_engine() {
     echo ($presets > 0 && $games > 0)
         ? "  ✓ 시드: 시작점 {$presets}개 · 카탈로그 {$games}개" . PHP_EOL
         : "  ✗ 시드 비었음: 시작점 {$presets}개 · 카탈로그 {$games}개" . PHP_EOL;
+
+    // 문구 자리에 번역 키가 들어가지 않았는지 — rc 패널은 플러그인 부트 전에 마이그레이션을
+    // 돌려서, trans() 로 시드하면 키가 그대로 저장된다.
+    $raw = DB::table("concierge_presets")->where("label", "like", "concierge::%")->orWhere("prompt", "like", "concierge::%")->count();
+    echo $raw === 0
+        ? "  ✓ 시작점 문구가 실제 문장" . PHP_EOL
+        : "  ✗ 시작점 {$raw}개에 번역 키가 그대로 들어감" . PHP_EOL;
   ' 2>&1 | grep -E "^  [✓✗]")
 
   echo "$out"

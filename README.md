@@ -142,6 +142,7 @@ player query it counts players; otherwise it watches network traffic.
 ## Requirements
 
 - Pelican Panel `v1.0.0-beta35` or newer
+- Tested on `v1.0.0-beta36` and on `v1.0.0-rc.4` with Wings `v1.0.0-rc.3`
 - An **LLM provider**. [Anthropic (Claude)](https://console.anthropic.com/) is the
   default and what this plugin is tuned for; **OpenAI**, **Google (Gemini)** and
   **local OpenAI-compatible endpoints** (Ollama, vLLM, llama.cpp) are also supported.
